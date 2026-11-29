@@ -262,6 +262,23 @@
       <hr style="border: 0; border-top: 1px solid var(--border); margin: 16px 0;">
 
       <!-- Rate Configuration (flexible time tiers) -->
+      <!-- Restore exited vehicles -->
+      <h4 style="margin-bottom:4px;">Гарсан машиныг сэргээх</h4>
+      <small style="color:#64748b;">Системд гарсан гэж бүртгэгдсэн ч зогсоолд байгаа машиныг жагсаалтад буцааж бүртгэнэ. Сүүлийн 7 хоногийн бүртгэлээс хайна.</small>
+      <div class="form-group" style="margin-top:8px;">
+        <label for="restore-search">Улсын Дугаар</label>
+        <input type="text" id="restore-search" maxlength="7" placeholder="Хоосон бол сүүлийн бүртгэлүүд" style="text-transform: uppercase;" />
+      </div>
+      <button type="button" id="restore-search-btn" class="btn-admin">Хайх</button>
+      <table>
+        <thead>
+          <tr><th>Дугаар</th><th>Гарсан</th><th>Төлбөр</th><th></th></tr>
+        </thead>
+        <tbody id="restore-results-body"></tbody>
+      </table>
+
+      <hr style="border: 0; border-top: 1px solid var(--border); margin: 16px 0;">
+
       <h4 style="margin-bottom:8px;">Зогсоолын үнийн тохиргоо (₮)</h4>
       <form id="rate-settings-form">
         <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap:8px;">
@@ -458,8 +475,34 @@
     </div>
   </div>
 
+  <!-- Restore vehicle modal -->
+  <div id="restore-modal" style="display: none; position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(0, 0, 0, 0.6); justify-content: center; align-items: center; z-index: 9999;">
+    <div style="background: #ffffff; padding: 2rem; border-radius: 12px; width: 90%; max-width: 400px; max-height: 90vh; overflow: auto; box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.3);">
+      <h3 style="color: #1e3a8a; margin-top: 0; margin-bottom: 1rem; font-size: 1.25rem; text-align: center;">Машиныг сэргээх</h3>
+
+      <div style="background: #f8fafc; padding: 1rem; border-radius: 8px; margin-bottom: 1rem; border: 1px solid #e2e8f0;">
+        <p style="margin: 0.35rem 0; color: #334155;"><strong>Улсын Дугаар:</strong> <span id="restore-modal-plate"></span></p>
+        <p style="margin: 0.35rem 0; color: #334155;"><strong>Гарсан:</strong> <span id="restore-modal-exit"></span></p>
+        <p style="margin: 0.35rem 0; color: #334155;"><strong>Өмнө төлсөн:</strong> <span id="restore-modal-paid"></span></p>
+      </div>
+
+      <div class="form-group">
+        <label for="restore-entry-time">Орсон огноо, цаг</label>
+        <input type="datetime-local" id="restore-entry-time" />
+        <small id="restore-entry-note" style="color:#64748b;"></small>
+      </div>
+
+      <p style="margin: 0.5rem 0; font-size: 0.85rem; color: #334155; font-weight: 600;">Өмнөх төлбөрийн бүртгэлийг яах вэ?</p>
+      <div style="display: flex; flex-direction: column; gap: 0.5rem;">
+        <button onclick="applyRestore('void')" style="background-color: #dc2626;">Хүчингүй болгох<br><small style="font-weight:400;">(мөнгө аваагүй / буруу гаргасан)</small></button>
+        <button onclick="applyRestore('keep')" style="background-color: #16a34a;">Хэвээр үлдээх<br><small style="font-weight:400;">(төлсөн мөнгийг гарахдаа хасч тооцно)</small></button>
+        <button onclick="closeRestore()" style="background-color: #64748b; margin-top: 0.25rem;">Цуцлах</button>
+      </div>
+    </div>
+  </div>
+
   <script src="https://www.gstatic.com/firebasejs/9.22.1/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/9.22.1/firebase-database-compat.js"></script>
-  <script src="app.js?v=8"></script>
+  <script src="app.js?v=9"></script>
 </body>
 </html>
