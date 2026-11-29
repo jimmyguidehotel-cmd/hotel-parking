@@ -307,7 +307,7 @@ function renderActivityLog(historyData) {
     .sort((a, b) => b[1].timestamp - a[1].timestamp)
     .forEach(([key, record]) => {
       const row = document.createElement('tr');
-      const methodText = record.voided ? 'Хүчингүй (устгасан)' : (PAYMENT_LABELS[record.paymentMethod] || '—');
+      const methodText = record.voided ? (record.restored ? 'Хүчингүй (сэргээсэн)' : 'Хүчингүй (устгасан)') : ((PAYMENT_LABELS[record.paymentMethod] || '—') + (record.restored ? ' 🔄' : ''));
       const editedMark = record.edits ? ' ✏️' : '';
 
       let actions = '';
@@ -861,7 +861,7 @@ function renderActiveTable(filter = '') {
     row.innerHTML = `
       <td><strong>${v.plate}</strong></td>
       <td>${formattedTime}${isStale ? `<br><small style="color:#b45309;">⚠️ ${Math.floor(hoursInside / 24)} өдөр</small>` : ''}</td>
-      <td>${v.entryStaff}${v.manualEntry ? ' <span title="Админ гараар бүртгэсэн">✏️</span>' : ''}</td>
+      <td>${v.entryStaff}${v.manualEntry ? ' <span title="Админ гараар бүртгэсэн">✏️</span>' : ''}${v.restored ? ' <span title="Админ сэргээсэн">🔄</span>' : ''}${v.prepaid ? `<br><small>Өмнө төлсөн ₮${Number(v.prepaid).toLocaleString()}</small>` : ''}</td>
       <td><button class="btn-danger" onclick="openCheckoutModal('${key}')">Гаргах</button>${voidBtn}</td>
     `;
     tableBody.appendChild(row);
@@ -881,6 +881,7 @@ function voidVehicle(key) {
     entryStaff: v.entryStaff,
     exitStaff: currentUser,
     duration: '—',
+    entryTime: v.entryTime,
     fee: 0,
     paymentMethod: 'Void',
     voided: true,
@@ -943,7 +944,10 @@ function buildCheckoutSnapshot(key, vehicle) {
 
   const cleanPlate = vehicle.plate.replace(/[.#$\[\]]/g, '').toUpperCase();
   const isFreeVehicle = !!freeVehiclesMap[cleanPlate];
-  const fee = calculateParkingFee(totalMinutes, isFreeVehicle);
+  // A restored car may carry "prepaid" money from its earlier exit; only the difference is due now
+  const prepaid = Number(vehicle.prepaid) || 0;
+  const fullPrice = calculateParkingFee(totalMinutes, isFreeVehicle);
+  const fee = Math.max(0, fullPrice - prepaid);
 
   const days = Math.floor(totalMinutes / 1440);
   const hrs = Math.floor((totalMinutes % 1440) / 60);
@@ -954,10 +958,13 @@ function buildCheckoutSnapshot(key, vehicle) {
     key,
     plate: vehicle.plate,
     entryStaff: vehicle.entryStaff,
+    entryTime: vehicle.entryTime,
     frozenAt,
     totalMinutes,
     durationText,
     fee,
+    fullPrice,
+    prepaid,
     isFreeVehicle
   };
 }
@@ -974,7 +981,11 @@ function showCheckoutModal() {
 
   const note = document.getElementById('modal-frozen-note');
   if (note) {
-    note.textContent = `🔒 Үнэ ${new Date(snap.frozenAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} цагт хөлдсөн`;
+    let noteText = `🔒 Үнэ ${new Date(snap.frozenAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} цагт хөлдсөн`;
+    if (snap.prepaid > 0) {
+      noteText += ` · Нийт ₮${snap.fullPrice.toLocaleString()} − өмнө төлсөн ₮${snap.prepaid.toLocaleString()}`;
+    }
+    note.textContent = noteText;
   }
   document.getElementById('receipt-modal').style.display = 'flex';
 }
@@ -1021,6 +1032,9 @@ function confirmCheckout(paymentMethod) {
     calculatedFee: snap.fee,      // original price, so a wrong 'Free' can be corrected later
     paymentMethod: paymentMethod, // Log payment method to Firebase
     exitTime: snap.frozenAt,      // the moment the price was frozen
+    entryTime: snap.entryTime,    // kept so the car can be restored later
+    fullPrice: snap.fullPrice,
+    prepaid: snap.prepaid,
     timestamp: Date.now()
   });
 
@@ -1068,6 +1082,168 @@ function cleanupOldLogs() {
           .catch((err) => console.error('Error cleaning up logs:', err));
       }
     });
+}
+
+// ==========================================
+// RESTORE AN EXITED VEHICLE (ADMIN)
+// ==========================================
+// For a car that is physically still in the lot but was exited in the system.
+let restoreCandidates = {};
+let restoringKey = null;
+
+// "1d 2h 3m" / "2h 3m" -> minutes
+function parseDurationMinutes(text) {
+  const m = /^(?:(\d+)d\s*)?(?:(\d+)h\s*)?(?:(\d+)m)?$/.exec(String(text || '').trim());
+  if (!m) return 0;
+  return (Number(m[1]) || 0) * 1440 + (Number(m[2]) || 0) * 60 + (Number(m[3]) || 0);
+}
+
+// Newer records store the real entry time; older ones are worked out from exit time - duration
+function getRecordEntryTime(rec) {
+  if (rec.entryTime) return { ts: new Date(rec.entryTime).getTime(), derived: false, known: true };
+  const exitTs = rec.exitTime || rec.timestamp;
+  const mins = parseDurationMinutes(rec.duration);
+  if (mins > 0) return { ts: exitTs - mins * 60000, derived: true, known: true };
+  return { ts: exitTs, derived: true, known: false };
+}
+
+function searchExitedVehicles() {
+  if (currentRole !== 'admin') return;
+  const q = (document.getElementById('restore-search').value || '').trim().toUpperCase();
+  const body = document.getElementById('restore-results-body');
+  body.innerHTML = '<tr><td colspan="4" style="text-align:center; color:#64748b;">Хайж байна...</td></tr>';
+
+  db.ref('history_log').once('value').then((snap) => {
+    restoreCandidates = snap.val() || {};
+    const rows = Object.entries(restoreCandidates)
+      .filter(([, r]) => !q || String(r.plate || '').toUpperCase().includes(q))
+      .sort((a, b) => (b[1].timestamp || 0) - (a[1].timestamp || 0))
+      .slice(0, 30);
+
+    body.innerHTML = '';
+    if (rows.length === 0) {
+      body.innerHTML = `<tr><td colspan="4" style="text-align:center; color:#64748b;">Олдсонгүй (сүүлийн ${PURGE_AFTER_DAYS} хоногийн бүртгэлээс хайна)</td></tr>`;
+      return;
+    }
+    rows.forEach(([key, r]) => {
+      const exitTs = r.exitTime || r.timestamp;
+      const methodText = r.voided ? 'Хүчингүй' : (PAYMENT_LABELS[r.paymentMethod] || '—');
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td><strong>${r.plate}</strong></td>
+        <td>${formatDateTime(exitTs)}<br><small>${r.exitStaff || ''}</small></td>
+        <td>₮${Number(r.fee || 0).toLocaleString()}<br><small>${methodText}</small></td>
+        <td>${r.restored
+          ? '<small>🔄 Сэргээсэн</small>'
+          : `<button type="button" class="btn-admin" style="width:auto; padding:6px 12px; font-size:0.85rem;" onclick="openRestore('${key}')">Сэргээх</button>`}</td>
+      `;
+      body.appendChild(tr);
+    });
+  }).catch((err) => {
+    body.innerHTML = '';
+    alert('Хайхад алдаа гарлаа: ' + err.message);
+  });
+}
+
+function openRestore(key) {
+  if (currentRole !== 'admin') return;
+  const rec = restoreCandidates[key];
+  if (!rec) return;
+  restoringKey = key;
+
+  const entry = getRecordEntryTime(rec);
+  const exitTs = rec.exitTime || rec.timestamp;
+  const paid = rec.voided ? 0 : (Number(rec.fee) || 0);
+
+  document.getElementById('restore-modal-plate').textContent = rec.plate;
+  document.getElementById('restore-modal-exit').textContent = `${formatDateTime(exitTs)} (${rec.exitStaff || '—'})`;
+  document.getElementById('restore-modal-paid').textContent = rec.voided
+    ? 'Хүчингүй болгосон бүртгэл'
+    : `₮${paid.toLocaleString()} (${PAYMENT_LABELS[rec.paymentMethod] || '—'})`;
+  document.getElementById('restore-entry-time').value = toLocalInputValue(new Date(entry.ts));
+  document.getElementById('restore-entry-note').textContent = !entry.known
+    ? '⚠️ Орсон цаг тодорхойгүй. Өөрөө зөв цагийг оруулна уу.'
+    : (entry.derived ? 'Орсон цагийг гарсан цаг болон хугацаанаас тооцоолсон. Шалгаад засаарай.' : 'Анхны орсон цаг.');
+  document.getElementById('restore-modal').style.display = 'flex';
+}
+
+function closeRestore() {
+  document.getElementById('restore-modal').style.display = 'none';
+  restoringKey = null;
+}
+
+// mode 'void': the old payment record is cancelled (money was not really taken / exit was a mistake)
+// mode 'keep': the old payment stays counted, and is subtracted from the price at the real exit
+function applyRestore(mode) {
+  if (currentRole !== 'admin') return;
+  const key = restoringKey;
+  const rec = restoreCandidates[key];
+  if (!rec) { closeRestore(); return; }
+  if (rec.restored) { alert('Энэ бүртгэл аль хэдийн сэргээгдсэн байна.'); return; }
+
+  const entryTs = new Date(document.getElementById('restore-entry-time').value).getTime();
+  if (isNaN(entryTs)) { alert('Орсон цагийг сонгоно уу.'); return; }
+  if (entryTs > Date.now()) { alert('Орсон цаг ирээдүйд байж болохгүй.'); return; }
+  if (Object.values(activeVehiclesMap).some(v => v.plate === rec.plate)) {
+    alert('Энэ машин зогсоолын жагсаалтад аль хэдийн байна!');
+    return;
+  }
+
+  const paidBefore = rec.voided ? 0 : (Number(rec.fee) || 0);
+  const prepaid = mode === 'keep' ? paidBefore : 0;
+
+  let consequence;
+  if (mode === 'void') {
+    consequence = rec.voided || paidBefore === 0
+      ? 'Өмнөх бүртгэл дахин тооцогдохгүй.'
+      : `Өмнөх ₮${paidBefore.toLocaleString()}-ийн төлбөрийн бүртгэл хүчингүй болж, ээлжийн орлогоос хасагдана.`;
+  } else {
+    consequence = prepaid > 0
+      ? `Өмнөх ₮${prepaid.toLocaleString()} орлогод хэвээр үлдэж, гарахдаа нийт үнээс хасагдана.`
+      : 'Өмнөх төлбөр байхгүй тул нийт үнийг төлнө.';
+  }
+  if (!confirm(`Машин: ${rec.plate}\nОрсон цаг: ${formatDateTime(entryTs)}\n\n${consequence}\n\nМашиныг зогсоолын жагсаалтад буцааж бүртгэх үү?`)) return;
+
+  const newKey = db.ref('active_vehicles').push().key;
+  const vehicle = {
+    plate: rec.plate,
+    entryTime: new Date(entryTs).toISOString(),
+    entryStaff: rec.entryStaff || currentUser,
+    restored: true,
+    restoredBy: currentUser,
+    timestamp: Date.now()
+  };
+  if (prepaid > 0) vehicle.prepaid = prepaid;
+
+  const updates = {};
+  updates[`active_vehicles/${newKey}`] = vehicle;
+  updates[`history_log/${key}/restored`] = true;
+  updates[`history_log/${key}/restoredBy`] = currentUser;
+  updates[`history_log/${key}/restoredAt`] = Date.now();
+  if (mode === 'void' && !rec.voided) {
+    updates[`history_log/${key}/voided`] = true;
+    updates[`history_log/${key}/previousMethod`] = rec.paymentMethod || null;
+    updates[`history_log/${key}/paymentMethod`] = 'Void';
+    updates[`history_log/${key}/fee`] = 0;
+  }
+
+  db.ref().update(updates)
+    .then(() => {
+      closeRestore();
+      searchExitedVehicles();
+      alert(`${rec.plate} зогсоолын жагсаалтад буцаж бүртгэгдлээ.`);
+    })
+    .catch((err) => alert('Алдаа: ' + err.message));
+}
+
+const restoreSearchBtn = document.getElementById('restore-search-btn');
+const restoreSearchInput = document.getElementById('restore-search');
+if (restoreSearchBtn) restoreSearchBtn.addEventListener('click', searchExitedVehicles);
+if (restoreSearchInput) {
+  restoreSearchInput.addEventListener('input', (e) => { e.target.value = e.target.value.toUpperCase(); });
+  restoreSearchInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); searchExitedVehicles(); }
+  });
 }
 
 // ==========================================
